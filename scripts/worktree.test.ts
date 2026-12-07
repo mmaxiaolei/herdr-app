@@ -29,9 +29,10 @@ function rowsOf(node: any): any[] {
 
 const absent = async (_c: unknown, args: string[]) => ({ code: args[0] === "show-ref" ? 1 : 0, stdout: "", stderr: "" });
 
-function harness(focusedMachine: string | null = null, execImpl?: (command: string, args: string[], options: any) => Promise<any>) {
+function harness(focusedMachine: string | null = null, execImpl?: (command: string, args: string[], options: any) => Promise<any>, settings: string | null = null) {
   let spaceList: any[] = [];
   let paneList: any[] = [];
+  let terminalList: any[] = [];
   const reads = { spaces: 0, panes: 0 };
   const writes: unknown[] = [];
   const destinations: (string | null)[] = [];
@@ -46,6 +47,9 @@ function harness(focusedMachine: string | null = null, execImpl?: (command: stri
     spaces: () => { reads.spaces++; return structuredClone(spaceList); },
     panes: () => { reads.panes++; return structuredClone(paneList); },
     props: () => propsValue, closeOverlay: () => {},
+    terminals: () => structuredClone(terminalList),
+    appHome: () => "/app",
+    readTextFile: async () => settings,
     run: (command: string, args: any) => {
       writes.push([command, args]);
       if (command === "space.new") destinations.push(args.machine === "" ? null : args.machine ?? focusedMachine);
@@ -57,8 +61,8 @@ function harness(focusedMachine: string | null = null, execImpl?: (command: stri
   };
   const Worktree = new Function(...Object.keys(globals), `${source}; return Worktree;`)(...Object.values(globals));
   const worktree = new Worktree();
-  Object.assign(worktree, { source: "remote", opening: false, text: "", at: 0, repo: { name: "repo" }, userHome: "/home/user", query: { new: "", local: "", remote: "", open: "" } });
-  return { worktree, reads, writes, destinations, executions, props: propsValue, snapshot: (spaces: any[], panes: any[]) => { spaceList = spaces; paneList = panes; } };
+  Object.assign(worktree, { source: "remote", opening: false, text: "", at: 0, repo: { name: "repo" }, userHome: "/home/user", root: "/home/user/.herdr/worktrees", query: { new: "", local: "", remote: "", open: "" } });
+  return { worktree, reads, writes, destinations, executions, props: propsValue, snapshot: (spaces: any[], panes: any[]) => { spaceList = spaces; paneList = panes; }, setTerminals: (list: any[]) => { terminalList = list; } };
 }
 
 test("open render reads spaces and panes once and refreshes both on the next render", () => {
@@ -300,6 +304,11 @@ function removal(execImpl: (command: string, args: string[]) => Promise<any>) {
     if (args.includes("status")) return { code: 0, stdout: "", stderr: "" };
     if (args.includes("--absolute-git-dir")) return { code: 0, stdout: "/repo/.git", stderr: "" };
     if (args.includes("config")) return { code: 1, stdout: "", stderr: "" };
+    if (args.includes("worktree") && args.includes("list")) {
+      const custom = await execImpl(args[0] === "git" ? args[0] : "git", args);
+      if (custom.stdout || custom.code !== 0) return custom;
+      return { code: 0, stdout: "worktree /wt\nHEAD abc\nbranch refs/heads/feature/foo\n", stderr: "" };
+    }
     return execImpl(args[0] === "git" ? args[0] : "git", args);
   });
   harnessed.props.space = "s1";
@@ -553,6 +562,58 @@ test("the opening branch still resolves before later enters follow the source", 
   });
   await worktree.work({ notify() {} }, true);
   expect(executions.at(-1).args).toEqual(["worktree", "add", "--track", "-b", "feature", "/home/user/.herdr/worktrees/repo/feature", "origin/feature"]);
+});
+
+test("new worktree uses worktrees.directory", async () => {
+  const { worktree, executions, writes } = harness(null, absent, '{"worktrees":{"directory":"~/Developer/worktrees"}}');
+  worktree.userHome = "/home/user";
+  worktree.repo = { name: "repo", main: "/repo", top: "/repo", linked: false };
+  worktree.on = null;
+  await worktree.loadRoot();
+  expect(await worktree.place("new", "feature/foo")).toBe("");
+  expect(executions.at(-1).args).toEqual(["worktree", "add", "-b", "feature/foo", "/home/user/Developer/worktrees/repo/feature-foo", "HEAD"]);
+  expect(writes.at(-1)).toEqual(["space.new", { folder: "/home/user/Developer/worktrees/repo/feature-foo", machine: "" }]);
+});
+
+test("a non-latin branch name gets its own folder", async () => {
+  const { worktree, executions } = harness(null, absent);
+  worktree.repo = { name: "repo", main: "/repo", top: "/repo" };
+  expect(await worktree.place("new", "功能/测试")).toBe("");
+  expect(executions.find((e) => e.args[0] === "worktree")?.args[4]).toBe("/home/user/.herdr/worktrees/repo/功能-测试");
+});
+
+test("a symbol-only branch name gets a hashed folder", async () => {
+  const { worktree, executions } = harness(null, absent);
+  worktree.repo = { name: "repo", main: "/repo", top: "/repo" };
+  expect(await worktree.place("new", "///")).toBe("");
+  expect(executions.find((e) => e.args[0] === "worktree")?.args[4]).toMatch(/^\/home\/user\/\.herdr\/worktrees\/repo\/branch-[0-9a-f]{8}$/);
+});
+
+test("a locked worktree is refused before the space closes", async () => {
+  const { worktree, writes } = removal(async (_c, args) => {
+    if (args.includes("list")) return { code: 0, stdout: "worktree /wt\nlocked busy\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  });
+  expect(await worktree.remove()).toBe("This worktree is locked: busy");
+  expect(writes).toEqual([]);
+});
+
+test("remove waits for the space's programs to stop", async () => {
+  const { worktree, executions, setTerminals, snapshot } = removal(async () => ({ code: 0, stdout: "", stderr: "" }));
+  snapshot([{ id: "s1", name: "Feature", tabs: [{ id: "t" }] }], [{ tab: "t", terminal: "t1", cwd: "/wt" }]);
+  setTerminals([{ address: "t1", state: "live" }]);
+  let slept = 0;
+  const done = worktree.remove({ sleep: async () => { slept += 1; if (slept === 1) setTerminals([{ address: "t1", state: "dead" }]); } });
+  expect(await done).toBe("");
+  expect(slept).toBe(1);
+  expect(executions.some((e) => e.args[0] === "worktree" && e.args[1] === "remove")).toBe(true);
+});
+
+test("remove does not close the main checkout", async () => {
+  const { worktree, writes } = removal(async () => ({ code: 0, stdout: "", stderr: "" }));
+  worktree.repo = { ...worktree.repo, linked: false };
+  await worktree.work({ notify() {}, sleep: async () => {} });
+  expect(writes).toEqual([]);
 });
 
 test("a checkout with no space keeps the caller's tab and argv", () => {

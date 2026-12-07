@@ -4,7 +4,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, Checkbox } from "gpui-base";
-import { run, props, closeOverlay, theme, spaces, panes, exec, home } from "herdr";
+import { run, props, closeOverlay, theme, spaces, panes, terminals, exec, home, appHome, readTextFile } from "herdr";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s, all = panes()) {
@@ -13,14 +13,30 @@ function place(s, all = panes()) {
   return all.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder || null;
 }
 
-// Checkouts go to <ROOT>/<repo>/<branch, slashes as dashes>.
-const ROOT = (home) => `${home}/.herdr/worktrees`;
+// The mod owns this preference; paths belong to the space's machine, not the app.
+async function root(userHome) {
+  const raw = await readTextFile(`${appHome()}/settings.json`);
+  const directory = (raw === null ? {} : JSON.parse(raw))?.worktrees?.directory ?? "~/.herdr/worktrees";
+  if (typeof directory !== "string" || !directory.trim()) throw new Error("worktrees.directory must be a non-empty path.");
+  let path = directory.replace(/\\/g, "/");
+  if (path === "~" || path.startsWith("~/")) path = userHome.replace(/\\/g, "/").replace(/\/$/, "") + path.slice(1);
+  if (!path.startsWith("/") && !/^[A-Za-z]:\//.test(path)) throw new Error("worktrees.directory must be an absolute path or start with ~/.");
+  return path.replace(/\/+$/, "");
+}
 // Home as ~ (git says C:/Users/x where Windows says C:\Users\x).
 const tilde = (path, userHome) => {
   const [p, h] = [path, userHome].map((s) => s.replace(/\\/g, "/"));
   return p.startsWith(h) ? `~${p.slice(h.length)}` : path;
 };
-const slug = (branch) => branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+const slug = (branch) => {
+  const normalized = branch.normalize("NFC");
+  const name = normalized.replace(/[^\p{L}\p{M}\p{N}._-]+/gu, "-").replace(/^-+|-+$/g, "");
+  if (name) return name;
+  // Hash the original name so symbol-only branches do not share a folder.
+  let hash = 2166136261;
+  for (const char of normalized) hash = Math.imul(hash ^ char.codePointAt(0), 16777619);
+  return `branch-${(hash >>> 0).toString(16).padStart(8, "0")}`;
+};
 const ago = (s) => {
   const d = Date.now() / 1000 - s;
   return d < 3600 ? `${Math.max(1, Math.round(d / 60))}m` : d < 86400 ? `${Math.round(d / 3600)}h` : d < 86400 * 60 ? `${Math.round(d / 86400)}d` : `${Math.round(d / 86400 / 30)}mo`;
@@ -108,11 +124,19 @@ async function submodules(top, on) {
 // The repo a folder belongs to: its main checkout and name, and whether
 // the folder is itself a linked worktree. null outside git.
 async function repoOf(folder, on) {
-  const top = await git(folder, ["rev-parse", "--show-toplevel"], on);
-  const common = await git(folder, ["rev-parse", "--path-format=absolute", "--git-common-dir"], on);
-  if (!top.ok || !common.ok) return null;
+  const [top, common] = await Promise.all([
+    git(folder, ["rev-parse", "--show-toplevel"], on),
+    git(folder, ["rev-parse", "--path-format=absolute", "--git-common-dir"], on),
+  ]);
+  if (!top.ok) {
+    if (/^fatal: not a git repository\b/i.test(top.err)) return null;
+    throw new Error(top.err || "git rev-parse --show-toplevel failed.");
+  }
+  if (!common.ok) throw new Error(common.err || "git rev-parse --git-common-dir failed.");
   const main = common.out.endsWith("/.git") ? common.out.slice(0, -5) : common.out;
-  return { top: top.out, main, name: main.split("/").pop(), linked: main !== top.out };
+  // A bare repo hidden beside its worktrees (<project>/.bare) is named after its project.
+  const parts = main.split("/"), name = parts.at(-1) === ".bare" ? parts.at(-2) : parts.at(-1);
+  return { top: top.out, main, name, linked: main !== top.out };
 }
 
 export default class Worktree extends View {
@@ -155,6 +179,7 @@ export default class Worktree extends View {
           if (result.code !== 0 || !result.stdout.trim()) throw new Error("Could not find the remote home folder.");
           this.userHome = result.stdout.trim().replace(/\\/g, "/");
         }
+        if (this.source !== "remove") await this.loadRoot();
         this.folder = props()?.folder || place(this.space()) || this.userHome;
         // The repo is set last: Enter does nothing until the warnings it consents to are known.
         const repo = await repoOf(this.folder, this.on);
@@ -196,13 +221,14 @@ export default class Worktree extends View {
 
   // immediate is only the opening {branch} resolution. A later Enter follows the source.
   async work(cx, immediate = false) {
-    if (this.busy || !this.repo) return;
+    const remove = props()?.action === "remove";
+    if (this.busy || !this.repo || (remove && !this.repo.linked)) return;
     this.busy = true;
     this.error = "";
     cx.notify();
     try {
-      this.error = props().action === "remove"
-        ? await this.remove()
+      this.error = remove
+        ? await this.remove(cx)
         : immediate
           ? await this.resolveBranch((this.text ?? "").trim())
           : await this.create();
@@ -278,8 +304,12 @@ export default class Worktree extends View {
     return (await git(this.repo.main, ["show-ref", "--verify", "--quiet", `refs/heads/${name}`], this.on)).ok;
   }
 
+  async loadRoot() {
+    this.root = await root(this.userHome);
+  }
+
   treePath(branch) {
-    return `${ROOT(this.userHome)}/${this.repo.name}/${slug(branch)}`;
+    return `${this.root}/${this.repo.name}/${slug(branch)}`;
   }
 
   async added(path, args) {
@@ -380,7 +410,7 @@ export default class Worktree extends View {
     else spaceNew(c.path, this.on);
   }
 
-  async remove() {
+  async remove(cx) {
     // -d already refused. The checkout is gone; this enter is only the -D question.
     if (this.branchRefused) {
       const deleted = await git(this.repo.main, ["branch", "-D", this.branchRefused], this.on);
@@ -399,8 +429,24 @@ export default class Worktree extends View {
     this.dirty ||= status.out !== "";
     this.unpushed = [...new Set([...this.unpushed, ...unpushed])];
     if (changed) return "It changed since this opened. Enter again removes it anyway.";
-    // Terminals first: a shell sitting in the folder keeps it busy on Windows.
-    run("space.close", { id: s.id, confirmed: true });
+    const list = await git(this.repo.main, ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], this.on);
+    if (!list.ok) return list.err || "git worktree list failed.";
+    const checkout = list.out.split(/\n\n+/).map((record) => record.split("\n"))
+      .find(([path]) => path === `worktree ${this.repo.top}`);
+    if (!checkout) return "Git could not find this worktree.";
+    const lock = checkout.find((field) => field === "locked" || field.startsWith("locked "));
+    if (lock) return lock === "locked" ? "This worktree is locked." : `This worktree is locked: ${lock.slice(7)}`;
+    // Close first so the programs stop writing, then wait before deleting the folder.
+    if (s?.id) {
+      const tabs = new Set(s.tabs.map((tab) => tab.id));
+      this.closingTerminals = new Set(panes().filter((p) => p.terminal && tabs.has(p.tab)).map((p) => p.terminal));
+      run("space.close", { id: s.id, confirmed: true });
+    }
+    const deadline = Date.now() + 10_000;
+    while (this.closingTerminals?.size && terminals().some((t) => t.state === "live" && this.closingTerminals.has(t.address))) {
+      if (Date.now() >= deadline) return "The space's terminals haven't stopped yet. Press Enter to check again.";
+      await cx.sleep(50);
+    }
     const force = this.dirty || mods.length > 0;
     const r = await git(this.repo.main, ["worktree", "remove", ...(force ? ["--force"] : []), this.repo.top], this.on, 600_000);
     if (!r.ok) return r.err || "git worktree remove failed.";
@@ -519,7 +565,7 @@ export default class Worktree extends View {
     const t = theme();
     if (this.source === "remove") return this.renderRemove(t);
     const r = this.repo;
-    const home = r ? `${tilde(ROOT(this.userHome), this.userHome)}/${r.name}/` : "";
+    const home = r && this.root ? `${tilde(this.root, this.userHome)}/${r.name}/` : "";
     const detail = r === undefined
       ? (this.loading || "\u2026")
       : r === null
