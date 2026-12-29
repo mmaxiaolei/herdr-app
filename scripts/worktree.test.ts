@@ -446,11 +446,16 @@ test("a detached checkout has no delete-branch box", () => {
 
 test("menus and the guide expose one worktree dialog", async () => {
   const menu = await readFile(new URL("../defaults/mods/menu/main.js", import.meta.url), "utf8");
+  const sideMenu = await readFile(new URL("../defaults/mods/sheet-side/menus.js", import.meta.url), "utf8");
   const plus = await readFile(new URL("../defaults/mods/new-menu/main.js", import.meta.url), "utf8");
   const guide = await readFile(new URL("../defaults/AGENTS.md", import.meta.url), "utf8");
   expect(menu.match(/New worktree/g)).toHaveLength(1);
   expect(menu).not.toContain("Open worktree");
   expect(menu).toContain('action: "remote"');
+  expect(sideMenu.match(/New worktree/g)).toHaveLength(1);
+  expect(sideMenu).not.toContain("Open worktree");
+  expect(sideMenu).toContain('worktree("New worktree", "remote")');
+  expect(sideMenu).toContain("height: 340");
   expect(plus).not.toContain("worktree-open");
   expect(plus).toContain('action: "remote"');
   expect(plus).toContain("width: 560, height: 480");
@@ -626,4 +631,84 @@ test("a checkout with no space keeps the caller's tab and argv", () => {
   snapshot([{ id: "existing", tabs: [{ id: "tab" }] }], [{ tab: "tab", cwd: "/repo" }]);
   worktree.open(worktree.list[0]);
   expect(writes[1]).toEqual(["space.select", { id: "existing" }]);
+});
+
+test("remove renames a nested POSIX worktree aside and deletes it in the background", async () => {
+  const top = "/home/user/.herdr/worktrees/repo/feature-foo";
+  const { worktree, executions } = harness(null, async (command, args) => {
+    if (command === "git" && args.includes("status")) return { code: 0, stdout: "", stderr: "" };
+    if (command === "git" && args.includes("--absolute-git-dir")) return { code: 0, stdout: "/repo/.git", stderr: "" };
+    if (command === "git" && args.includes("config")) return { code: 1, stdout: "", stderr: "" };
+    if (command === "git" && args.includes("worktree") && args.includes("list")) {
+      return { code: 0, stdout: `worktree ${top}\nHEAD abc\nbranch refs/heads/feature/foo\n`, stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  });
+  Object.assign(worktree, {
+    on: null, dirty: false, unpushed: [], source: "remove",
+    repo: { name: "repo", main: "/repo", top, linked: true },
+    branch: "feature/foo", deleteBranch: true, userHome: "/home/user",
+  });
+  expect(await worktree.remove()).toBe("");
+  const mv = executions.find((e) => e.command === "mv");
+  const remove = executions.find((e) => e.command === "git" && e.args[0] === "worktree" && e.args[1] === "remove");
+  const cleanup = executions.find((e) => e.command === "sh");
+  expect(mv).toBeDefined();
+  expect(mv.args[0]).toBe("--");
+  expect(mv.args[1]).toBe(top);
+  expect(mv.args[2]).toMatch(/^\/home\/user\/\.herdr\/worktrees\/repo\/\.feature-foo\.herdr-removing-/);
+  expect(remove.args).toEqual(["worktree", "remove", top]);
+  expect(cleanup.args.at(-1)).toBe(mv.args[2]);
+  expect(executions.indexOf(mv)).toBeLessThan(executions.indexOf(remove));
+  expect(executions.indexOf(remove)).toBeLessThan(executions.indexOf(cleanup));
+});
+
+test("remove restores the renamed worktree if git worktree remove fails", async () => {
+  const top = "/home/user/.herdr/worktrees/repo/feature-foo";
+  const { worktree, executions } = harness(null, async (command, args) => {
+    if (command === "git" && args.includes("status")) return { code: 0, stdout: "", stderr: "" };
+    if (command === "git" && args.includes("--absolute-git-dir")) return { code: 0, stdout: "/repo/.git", stderr: "" };
+    if (command === "git" && args.includes("config")) return { code: 1, stdout: "", stderr: "" };
+    if (command === "git" && args.includes("worktree") && args.includes("list")) {
+      return { code: 0, stdout: `worktree ${top}\nHEAD abc\nbranch refs/heads/feature/foo\n`, stderr: "" };
+    }
+    if (command === "git" && args[0] === "worktree" && args[1] === "remove") {
+      return { code: 128, stdout: "", stderr: "fatal: failed to remove" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  });
+  Object.assign(worktree, {
+    on: null, dirty: false, unpushed: [], source: "remove",
+    repo: { name: "repo", main: "/repo", top, linked: true },
+    branch: "feature/foo", deleteBranch: true, userHome: "/home/user",
+  });
+  expect(await worktree.remove()).toBe("fatal: failed to remove");
+  const moves = executions.filter((e) => e.command === "mv");
+  expect(moves).toHaveLength(2);
+  expect(moves[1].args).toEqual(["--", moves[0].args[2], top]);
+  expect(executions.some((e) => e.command === "sh")).toBe(false);
+  expect(executions.some((e) => e.command === "git" && e.args[0] === "branch")).toBe(false);
+});
+
+test("remove skips mv on Windows paths and still runs git worktree remove", async () => {
+  const top = "C:/Users/user/.herdr/worktrees/repo/feature-foo";
+  const { worktree, executions } = harness(null, async (command, args) => {
+    if (command === "git" && args.includes("status")) return { code: 0, stdout: "", stderr: "" };
+    if (command === "git" && args.includes("--absolute-git-dir")) return { code: 0, stdout: "C:/repo/.git", stderr: "" };
+    if (command === "git" && args.includes("config")) return { code: 1, stdout: "", stderr: "" };
+    if (command === "git" && args.includes("worktree") && args.includes("list")) {
+      return { code: 0, stdout: `worktree ${top}\nHEAD abc\nbranch refs/heads/feature/foo\n`, stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  });
+  Object.assign(worktree, {
+    on: null, dirty: false, unpushed: [], source: "remove",
+    repo: { name: "repo", main: "C:/repo", top, linked: true },
+    branch: "feature/foo", deleteBranch: false, userHome: "C:/Users/user",
+  });
+  expect(await worktree.remove()).toBe("");
+  expect(executions.some((e) => e.command === "mv")).toBe(false);
+  expect(executions.some((e) => e.command === "sh")).toBe(false);
+  expect(executions.find((e) => e.command === "git" && e.args[0] === "worktree" && e.args[1] === "remove")?.args)
+    .toEqual(["worktree", "remove", top]);
 });

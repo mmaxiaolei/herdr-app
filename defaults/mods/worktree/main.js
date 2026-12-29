@@ -158,6 +158,7 @@ export default class Worktree extends View {
     this.handle.focus(); // the root is mounted from the first frame: keep the keyboard here while loading
     if (props()?.action !== "remove") this.input.focus();
     this.busy = false;
+    this.busyText = "";
     this.error = "";
     this.repo = undefined; // undefined: looking, null: not in git
     this.dirty = false;
@@ -180,13 +181,26 @@ export default class Worktree extends View {
           this.userHome = result.stdout.trim().replace(/\\/g, "/");
         }
         if (this.source !== "remove") await this.loadRoot();
-        this.folder = props()?.folder || place(this.space()) || this.userHome;
+        const space = this.space();
+        const primary = props()?.folder || place(space) || this.userHome;
+        this.folder = primary;
         // The repo is set last: Enter does nothing until the warnings it consents to are known.
-        const repo = await repoOf(this.folder, this.on);
+        let repo = await repoOf(primary, this.on);
+        if (!repo && !props()?.folder && space?.folder && space.folder !== primary) {
+          const fallback = await repoOf(space.folder, this.on);
+          if (fallback) {
+            this.folder = space.folder;
+            repo = fallback;
+          }
+        }
         if (repo && props().action === "remove") {
-          this.dirty = (await git(repo.top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], this.on)).out !== "";
-          this.unpushed = (await submodules(repo.top, this.on)).unpushed;
-          const head = await git(repo.top, ["rev-parse", "--abbrev-ref", "HEAD"], this.on);
+          const [status, sub, head] = await Promise.all([
+            git(repo.top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], this.on),
+            submodules(repo.top, this.on),
+            git(repo.top, ["rev-parse", "--abbrev-ref", "HEAD"], this.on),
+          ]);
+          this.dirty = status.out !== "";
+          this.unpushed = sub.unpushed;
           // Detached HEAD is "HEAD": there is no local branch to delete.
           this.branch = head.ok && head.out && head.out !== "HEAD" ? head.out : "";
           if (!head.ok) this.error = head.err || "git rev-parse failed.";
@@ -224,6 +238,7 @@ export default class Worktree extends View {
     const remove = props()?.action === "remove";
     if (this.busy || !this.repo || (remove && !this.repo.linked)) return;
     this.busy = true;
+    this.busyText = "";
     this.error = "";
     cx.notify();
     try {
@@ -234,6 +249,7 @@ export default class Worktree extends View {
           : await this.create();
     } catch (error) { this.error = String(error); }
     this.busy = false;
+    this.busyText = "";
     if (!this.error) this.close();
     cx.notify();
   }
@@ -410,26 +426,66 @@ export default class Worktree extends View {
     else spaceNew(c.path, this.on);
   }
 
+  // Moving the checkout aside on the same filesystem is O(1), so `git worktree remove`
+  // only drops git's admin metadata while the file tree is deleted in the background.
+  async removeCheckout(force) {
+    const top = this.repo.top.replace(/\/+$/, "");
+    const slash = top.lastIndexOf("/");
+    let trash = null;
+    if (top.startsWith("/") && slash > 0) {
+      const parent = top.slice(0, slash);
+      const name = top.slice(slash + 1);
+      const candidate = `${parent}/.${name}.herdr-removing-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      try {
+        const moved = await exec("mv", ["--", top, candidate], { cwd: parent, on: this.on });
+        if (moved.code === 0) trash = candidate;
+      } catch {}
+    }
+    const r = await git(this.repo.main, ["worktree", "remove", ...(force ? ["--force"] : []), this.repo.top], this.on, 600_000);
+    if (!r.ok) {
+      if (trash) {
+        // Restore the checkout if git refused to drop it.
+        try { await exec("mv", ["--", trash, top], { cwd: top.slice(0, slash), on: this.on }); } catch {}
+      }
+      return r.err || "git worktree remove failed.";
+    }
+    if (trash) {
+      // Close stdio so exec returns immediately while rm finishes in the background.
+      try {
+        await exec("sh", ["-c", 'nohup sh -c \'rm -rf -- "$1" || { chmod -R u+w -- "$1" 2>/dev/null; rm -rf -- "$1"; }\' _ "$1" </dev/null >/dev/null 2>&1 &', "_", trash], { cwd: this.repo.main, on: this.on });
+      } catch {}
+    }
+    return "";
+  }
+
   async remove(cx) {
+    const stage = (text) => {
+      this.busyText = text;
+      cx?.notify?.();
+    };
     // -d already refused. The checkout is gone; this enter is only the -D question.
     if (this.branchRefused) {
+      stage("Deleting branch\u2026");
       const deleted = await git(this.repo.main, ["branch", "-D", this.branchRefused], this.on);
       return deleted.ok ? "" : deleted.err || "git branch -D failed.";
     }
     // Locked by Enter before any await. A later click must not change which branch goes.
     const branch = this.branchChoice != null ? this.branchChoice : (this.deleteBranch ? (this.branch || "") : "");
     const s = this.space();
-    const status = await git(this.repo.top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], this.on);
+    stage("Checking\u2026");
+    const [status, { mods, unpushed }, list] = await Promise.all([
+      git(this.repo.top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], this.on),
+      submodules(this.repo.top, this.on),
+      git(this.repo.main, ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], this.on),
+    ]);
     if (!status.ok) return status.err || "git status failed.";
     // git refuses a worktree with submodules unless forced, because their
     // history goes with it. The popup already showed what's at risk; only
     // risk that appeared since it opened gets one more warning.
-    const { mods, unpushed } = await submodules(this.repo.top, this.on);
     const changed = (status.out && !this.dirty) || unpushed.some((name) => !this.unpushed.includes(name));
     this.dirty ||= status.out !== "";
     this.unpushed = [...new Set([...this.unpushed, ...unpushed])];
     if (changed) return "It changed since this opened. Enter again removes it anyway.";
-    const list = await git(this.repo.main, ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], this.on);
     if (!list.ok) return list.err || "git worktree list failed.";
     const checkout = list.out.split(/\n\n+/).map((record) => record.split("\n"))
       .find(([path]) => path === `worktree ${this.repo.top}`);
@@ -437,6 +493,7 @@ export default class Worktree extends View {
     const lock = checkout.find((field) => field === "locked" || field.startsWith("locked "));
     if (lock) return lock === "locked" ? "This worktree is locked." : `This worktree is locked: ${lock.slice(7)}`;
     // Close first so the programs stop writing, then wait before deleting the folder.
+    stage("Closing terminals\u2026");
     if (s?.id) {
       const tabs = new Set(s.tabs.map((tab) => tab.id));
       this.closingTerminals = new Set(panes().filter((p) => p.terminal && tabs.has(p.tab)).map((p) => p.terminal));
@@ -447,10 +504,12 @@ export default class Worktree extends View {
       if (Date.now() >= deadline) return "The space's terminals haven't stopped yet. Press Enter to check again.";
       await cx.sleep(50);
     }
+    stage("Removing worktree\u2026");
     const force = this.dirty || mods.length > 0;
-    const r = await git(this.repo.main, ["worktree", "remove", ...(force ? ["--force"] : []), this.repo.top], this.on, 600_000);
-    if (!r.ok) return r.err || "git worktree remove failed.";
+    const removed = await this.removeCheckout(force);
+    if (removed) return removed;
     if (!branch) return "";
+    stage("Deleting branch\u2026");
     const deleted = await git(this.repo.main, ["branch", "-d", branch], this.on);
     if (deleted.ok) return "";
     // The directory is already gone. Show git's refusal and wait: Enter uses -D, Escape keeps the branch.
@@ -654,6 +713,6 @@ export default class Worktree extends View {
       .when(Boolean(this.error), (el) => el.child(div().text_color(t.blocked).child(this.error)))
       .when(Boolean(this.branchRefused), (el) => el.child(div().text_color(t.foreground).child(`Delete local branch ${this.branchRefused} anyway?`)))
       .child(div().flex_1())
-      .child(h_flex().justify_end().text_size(11).text_color(t.dim).gap(6).when(this.busy, (el) => el.child(div().frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90))).child(this.busy ? "working\u2026" : blocked ? "esc close" : this.branchRefused ? "\u21b5 delete anyway \u00b7 esc keep the branch" : "\u21b5 remove \u00b7 esc cancel"));
+      .child(h_flex().justify_end().text_size(11).text_color(t.dim).gap(6).when(this.busy, (el) => el.child(div().frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90))).child(this.busy ? (this.busyText || "working\u2026") : blocked ? "esc close" : this.branchRefused ? "\u21b5 delete anyway \u00b7 esc keep the branch" : "\u21b5 remove \u00b7 esc cancel"));
   }
 }

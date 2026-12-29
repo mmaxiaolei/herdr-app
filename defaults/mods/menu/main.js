@@ -15,10 +15,12 @@ function place(s) {
 
 // A space's checkout: "main" (a repo's own), "linked" (a worktree), or null.
 async function checkout(folder, on) {
-  const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder, on });
-  const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: folder, on });
+  const [top, common] = await Promise.all([
+    exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd: folder, on }),
+    exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: folder, on }),
+  ]);
   if (top.code !== 0 || common.code !== 0) return null;
-  return common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
+  return common.stdout.replace(/\n$/, "") === `${top.stdout.replace(/\n$/, "")}/.git` ? "main" : "linked";
 }
 
 function items(p, git) {
@@ -144,16 +146,22 @@ function shortcut(name, args) {
 export default class Menu extends View {
   init(_props, cx) {
     this.at = 0;
-    this.git = null;
+    const p = props();
+    this.git = p?.git ?? null;
     this.handle = cx.focus_handle();
     this.handle.focus();
-    const p = props();
     const space = p?.tab === "space" && spaces().find((s) => s.id === p.target?.id);
     const folder = space && place(space);
-    if (folder)
+    if (folder || space?.folder)
       cx.spawn(async (cx) => {
-        this.git = await checkout(folder, space.machine).catch(() => null);
-        cx.notify();
+        try {
+          let next = folder ? await checkout(folder, space.machine) : null;
+          if (!next && space.folder && space.folder !== folder) next = await checkout(space.folder, space.machine);
+          if (next !== this.git) {
+            this.git = next;
+            cx.notify();
+          }
+        } catch {}
       });
   }
 

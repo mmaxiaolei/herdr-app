@@ -56,11 +56,21 @@ export function icon(name, size) {
 
 const herdEnabled = () => Boolean(shared("herd.enabled"));
 
+async function checkout(cwd, on) {
+  const [top, common] = await Promise.all([
+    exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
+    exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+  ]);
+  if (top.code !== 0 || common.code !== 0) return null;
+  return common.stdout.replace(/\n$/, "") === `${top.stdout.replace(/\n$/, "")}/.git` ? "main" : "linked";
+}
+
 export class SidebarMenu {
   constructor(options, cx) {
     this.options = options;
     this.at = 0;
     this.colors = false;
+    this.git = options.git ?? null;
     this.focus = cx.focus_handle();
     this.focus.focus();
     if (options.menu !== "space") {
@@ -73,16 +83,14 @@ export class SidebarMenu {
     }
     const space = spaces().find(s => s.id === options.space);
     const cwd = space && place(space, panes());
-    if (!cwd) return;
+    if (!cwd && !space?.folder) return;
     cx.spawn(async cx => {
       try {
         const on = space.machine;
-        const [top, common] = await Promise.all([
-          exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
-          exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
-        ]);
-        if (top.code === 0 && common.code === 0) {
-          this.git = common.stdout.replace(/\n$/, "") === `${top.stdout.replace(/\n$/, "")}/.git` ? "main" : "linked";
+        let next = cwd ? await checkout(cwd, on) : null;
+        if (!next && space.folder && space.folder !== cwd) next = await checkout(space.folder, on);
+        if (next !== this.git) {
+          this.git = next;
           cx.notify();
         }
       } catch {}
@@ -129,12 +137,12 @@ export class SidebarMenu {
     const worktree = (label, action) => ({ label, icon: "git-branch", action: () => {
       closeOverlay(props().overlay);
       openOverlay({ mod: "worktree", kind: "dialog",
-        ...(action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }),
+        ...(action === "remove" ? { width: 440, height: 340 } : { width: 560, height: 480 }),
         props: { space: id, action } });
     } });
     return [
       command("Rename", "square-pen", "space.rename"),
-      ...(this.git ? [worktree("New worktree", "new"), worktree("Open worktree", "open")] : []),
+      ...(this.git ? [worktree("New worktree", "remote")] : []),
       ...(this.git === "linked" ? [worktree("Remove worktree", "remove")] : []),
       { label: "Color", icon: "circle-check", action: () => { this.colors = !this.colors; this.colorAt = -1; } },
       { ...command("Close", "x", "space.close"), separated: true },

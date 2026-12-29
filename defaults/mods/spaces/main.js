@@ -300,9 +300,10 @@ export default class Spaces extends View {
     });
   }
 
-  menu(w) {
+  menu(w, g) {
     // A popup is as tall as its items; height is only the most.
-    openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
+    const git = g ? (g.linked ? "linked" : "main") : undefined;
+    openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id }, ...(git ? { git } : {}) } });
   }
 
   orderingDue(now) {
@@ -507,7 +508,7 @@ export default class Spaces extends View {
         } else if (from === w.id) run("space.select", { id: w.id });
         cx.notify();
       })
-      .on_mouse_down("right", () => this.menu(w))
+      .on_mouse_down("right", () => this.menu(w, g))
       .child(
         h_flex()
           .gap(9)
