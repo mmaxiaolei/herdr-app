@@ -5791,7 +5791,13 @@ export default class Code extends View {
         })
     });
     context.update(|window, cx| window.draw(cx).clear(cx));
-    context.simulate_keystrokes("ctrl-c");
+    // macOS binds Copy to cmd-c rather than ctrl-c.
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    context.simulate_keystrokes(copy);
     context.update(|_, cx| {
         assert_eq!(
             cx.read_from_clipboard()
