@@ -42,6 +42,52 @@ const ago = (s) => {
   return d < 3600 ? `${Math.max(1, Math.round(d / 60))}m` : d < 86400 ? `${Math.round(d / 3600)}h` : d < 86400 * 60 ? `${Math.round(d / 86400)}d` : `${Math.round(d / 86400 / 30)}mo`;
 };
 
+// Archive Antigravity CLI (agy) conversations whose workspaces all live inside the
+// removed worktree, so they stop showing up in agy's session list and remote-control.
+const ARCHIVE_AGY_SCRIPT = [
+  "import glob, json, os, sqlite3, sys, urllib.parse, urllib.request",
+  "top = os.path.normpath(sys.argv[1]).rstrip('/')",
+  "root = os.path.expanduser('~/.gemini/antigravity-cli')",
+  "db = os.path.join(root, 'conversation_summaries.db')",
+  "if not os.path.exists(db): sys.exit(0)",
+  "targets = []",
+  "con = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=2)",
+  "try:",
+  "  for cid, uris in con.execute('SELECT conversation_id, workspace_uris FROM conversation_summaries'):",
+  "    if not uris: continue",
+  "    try: arr = json.loads(uris)",
+  "    except Exception: continue",
+  "    paths = [os.path.normpath(urllib.parse.unquote(u[7:])).rstrip('/') for u in arr if isinstance(u, str) and u.startswith('file://')]",
+  "    if paths and all(p == top or p.startswith(top + '/') for p in paths): targets.append(cid)",
+  "finally:",
+  "  con.close()",
+  "if not targets: sys.exit(0)",
+  "daemon = os.path.join(root, 'daemon')",
+  "candidates = [os.path.join(daemon, 'cli-server.json')] + sorted(glob.glob(os.path.join(daemon, 'cli_*.json')))",
+  "endpoint = None",
+  "for path in candidates:",
+  "  try:",
+  "    cfg = json.load(open(path))",
+  "    pid, port, token = cfg.get('pid'), cfg.get('port') or cfg.get('httpPort'), cfg.get('csrfToken')",
+  "    if pid and port and token:",
+  "      os.kill(pid, 0)",
+  "      endpoint = (port, token)",
+  "      break",
+  "  except Exception:",
+  "    continue",
+  "if not endpoint: sys.exit(0)",
+  "port, token = endpoint",
+  "url = f'http://127.0.0.1:{port}/product.v1.ConversationService/UpdateConversation'",
+  "headers = {'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': token}",
+  "for cid in targets:",
+  "  try:",
+  "    body = json.dumps({'conversationId': cid, 'annotations': {'archived': True}}).encode()",
+  "    req = urllib.request.Request(url, data=body, headers=headers, method='POST')",
+  "    with urllib.request.urlopen(req, timeout=3): pass",
+  "  except Exception:",
+  "    pass",
+].join("\n");
+
 // Every checkout of a repo (`git worktree list`), the main one first, then
 // the most recently committed: { path, branch, main, at }.
 async function checkouts(repo, on) {
@@ -458,6 +504,14 @@ export default class Worktree extends View {
     return "";
   }
 
+  async archiveAgyConversations() {
+    const top = this.repo.top.replace(/\/+$/, "");
+    if (!top.startsWith("/")) return;
+    try {
+      await exec("python3", ["-c", ARCHIVE_AGY_SCRIPT, top], { cwd: this.repo.main, on: this.on, timeout: 10_000 });
+    } catch {}
+  }
+
   async remove(cx) {
     const stage = (text) => {
       this.busyText = text;
@@ -508,6 +562,7 @@ export default class Worktree extends View {
     const force = this.dirty || mods.length > 0;
     const removed = await this.removeCheckout(force);
     if (removed) return removed;
+    await this.archiveAgyConversations();
     if (!branch) return "";
     stage("Deleting branch\u2026");
     const deleted = await git(this.repo.main, ["branch", "-d", branch], this.on);
